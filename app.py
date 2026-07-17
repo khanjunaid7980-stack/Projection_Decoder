@@ -349,8 +349,12 @@ def compute_signals(bundle, stats, point):
     verdict, agree = None, 0
     if real:
         counts = {sig: real.count(sig) for sig in set(real)}
-        verdict = max(counts, key=counts.get)
-        agree = counts[verdict]
+        top = max(counts.values())
+        winners = [s for s, c in counts.items() if c == top]
+        if len(winners) == 1:
+            verdict, agree = winners[0], top
+        else:
+            verdict, agree = "MIXED SIGNALS", top
     return {"per_method": per_method, "verdict": verdict, "agree": agree,
             "usable": len(real)}
 
@@ -367,7 +371,22 @@ VERDICT_MEANING = {
         "the market is pricing in growth well below the historical run-rate "
         "— the company only has to avoid deterioration for today's price to "
         "look cheap",
+    "MIXED SIGNALS":
+        "the usable methods disagree about what the price implies with no "
+        "majority view — judge each method's base-data quality before "
+        "leaning on any single one",
 }
+
+
+def verdict_sentence(sig):
+    """Tie-aware one-sentence overall verdict (no trailing period)."""
+    if not sig["verdict"]:
+        return None
+    if sig["verdict"] == "MIXED SIGNALS":
+        return (f"the {sig['usable']} usable methods split with no majority "
+                f"— **MIXED SIGNALS**: {VERDICT_MEANING['MIXED SIGNALS']}")
+    return (f"{sig['agree']} of {sig['usable']} usable method(s) say "
+            f"**{sig['verdict']}** — {VERDICT_MEANING[sig['verdict']]}")
 
 
 # ---------------------------------------------------------------------------
@@ -782,6 +801,8 @@ def run_analysis(price, shares, net_debt, fcf0, eps0, ebitda0, revenue,
     else:
         consensus = None
     simple_median = float(np.median(list(avail.values()))) if avail else None
+    divergence = (max(avail.values()) - min(avail.values())
+                  if len(avail) >= 2 else None)
 
     # Probability today's price is justified if history simply repeats:
     # per trial, value the firm at the historical FCFF CAGR under sampled
@@ -839,6 +860,7 @@ def run_analysis(price, shares, net_debt, fcf0, eps0, ebitda0, revenue,
             "stats": stats, "weights": weights, "weight_reason": weight_reason,
             "consensus_fallback": consensus_fallback, "ocf_ni": ocf_ni,
             "consensus": consensus, "simple_median": simple_median,
+            "divergence": divergence,
             "prob_justified": prob_justified, "mc_seconds": mc_seconds,
             "t1": t1, "t2": t2, "proj": proj}
 
@@ -1056,6 +1078,13 @@ def build_memo(ticker, bundle, res, sig, price, shares, net_debt, fcf0, eps,
         f"(weights {res['weights']['fcf']:.0%}/{res['weights']['eps']:.0%}/"
         f"{res['weights']['ebitda']:.0%}; simple median "
         f"{pct(res['simple_median'])})",
+    ]
+    if res["divergence"] is not None and res["divergence"] > 0.10:
+        lines.append(f"- **CAUTION — method divergence "
+                     f"{res['divergence'] * 100:.0f}pp**: the methods "
+                     "materially disagree; the blended consensus can "
+                     "mislead.")
+    lines += [
         "",
         "## Monte Carlo",
     ]
@@ -1079,9 +1108,7 @@ def build_memo(ticker, bundle, res, sig, price, shares, net_debt, fcf0, eps,
             lines.append(f"- {name}: not computable at g {pct(g_s)} / "
                          f"WACC {pct(w_s, 2)}")
     if sig["verdict"]:
-        lines += ["", f"## Verdict",
-                  f"**{sig['verdict']}** ({sig['agree']} of {sig['usable']} "
-                  f"usable methods) — {VERDICT_MEANING[sig['verdict']]}."]
+        lines += ["", "## Verdict", f"{verdict_sentence(sig)}."]
     warn_lines = [f"- {label}: {detail}" for lv, label, detail in checks
                   if lv != "pass"]
     if warn_lines:
@@ -1253,8 +1280,12 @@ def render_history(bundle):
                     css.loc[ridx, col] = "background-color:#e7f4e8;color:#1b5e20;"
         return css
 
-    st.dataframe(cagr_df.style.apply(colorize, axis=None)
-                 .format("{:.1f}%", na_rep="N/A"), width="stretch")
+    # Pre-format to strings: st.dataframe renders raw NaN cells as "None"
+    # regardless of the Styler's na_rep, so formatting must happen here.
+    cagr_disp = cagr_df.map(
+        lambda v: "N/A" if pd.isna(v) else f"{v:.1f}%")
+    st.dataframe(cagr_disp.style.apply(lambda _: colorize(cagr_df),
+                                       axis=None), width="stretch")
     st.caption("Green = positive and accelerating vs the longer horizon; "
                "red = negative or decelerating. Yahoo's free statements "
                "cover ~4–5 fiscal years, so 5Y/10Y may be N/A.")
@@ -1456,11 +1487,23 @@ def render_reverse_dcf(ticker, bundle, res, sig, price, shares, net_debt,
                       f"{pct(res['breakeven'])}"
                       if res["breakeven"] is not None else "")],
     }
+    base_missing = {
+        "fcf": fcf0 is None or fcf0 <= 0,
+        "eps": eps is None or eps <= 0,
+        "ebitda": ebitda is None or ebitda <= 0,
+    }
+    base_names = {"fcf": "FCFF", "eps": "diluted EPS", "ebitda": "EBITDA"}
     for col, key in zip(st.columns(3), METHOD_NAMES):
         with col:
             st.subheader(METHOD_NAMES[key])
             g = point[key]
-            if g is None:
+            if g is None and base_missing[key]:
+                st.metric("Implied annual growth", "Not applicable",
+                          help=f"This method needs a positive LTM "
+                               f"{base_names[key]} base, which is missing "
+                               "or non-positive for this company. It is "
+                               "excluded rather than guessed at.")
+            elif g is None:
                 st.metric("Implied annual growth", "Model bounds exceeded",
                           help=BOUNDS_TOOLTIP)
             else:
@@ -1483,6 +1526,13 @@ def render_reverse_dcf(ticker, bundle, res, sig, price, shares, net_debt,
             + (f"{res['ocf_ni']:.2f}" if res["ocf_ni"] is not None else "N/A")
             + f"). Simple median of method medians: "
             f"{pct(res['simple_median'])}.")
+    if res["divergence"] is not None and res["divergence"] > 0.10:
+        st.warning(f"**Method divergence: {res['divergence'] * 100:.0f}pp** "
+                   "between the highest and lowest method medians. The "
+                   "methods materially disagree about what the price "
+                   "implies, so the blended consensus can be misleading — "
+                   "check each method's base value (FCFF, EPS, EBITDA) and "
+                   "lean on the one with the most trustworthy inputs.")
 
     avail = {k: v for k, v in point.items() if v is not None}
     if avail:
@@ -1616,9 +1666,7 @@ def render_reverse_dcf(ticker, bundle, res, sig, price, shares, net_debt,
                         "implied growth rate.")
 
     if sig["verdict"]:
-        st.info(f"**Overall: {sig['agree']} of {sig['usable']} usable "
-                f"method(s) say {sig['verdict']}** — "
-                f"{VERDICT_MEANING[sig['verdict']]}.")
+        st.info(f"**Overall:** {verdict_sentence(sig)}.")
     else:
         st.info("**Overall:** insufficient data to render a verdict.")
 
@@ -1665,11 +1713,13 @@ def render_monte_carlo(bundle, res, n_sims, tgr, proxy_used):
         if hist_cagr is not None:
             fig.add_vline(x=hist_cagr * 100, line_dash="dash",
                           line_color="#444",
-                          annotation_text="Historical FCFF CAGR")
+                          annotation_text="Historical FCFF CAGR",
+                          annotation_position="top left")
         if res["consensus"] is not None:
             fig.add_vline(x=res["consensus"] * 100, line_dash="dot",
                           line_color="#d62728",
-                          annotation_text="Weighted consensus")
+                          annotation_text="Weighted consensus",
+                          annotation_position="top right")
         fig.update_layout(template="plotly_white", barmode="overlay",
                           height=380, xaxis_title="Implied growth rate (%)",
                           yaxis_title="Frequency",
@@ -2018,11 +2068,15 @@ def main():
 
     # ----------------------------- sidebar -----------------------------------
     st.sidebar.title("📉 Reverse DCF")
-    ticker_in = st.sidebar.text_input("Stock ticker",
-                                      placeholder="e.g. NKE, AAPL, TSLA")
-    if st.sidebar.button("▶  Run Analysis", type="primary", width="stretch"):
-        if ticker_in.strip():
-            st.session_state["ticker"] = ticker_in.strip().upper()
+    with st.sidebar.form("run_form", border=False):
+        ticker_in = st.text_input("Stock ticker",
+                                  placeholder="e.g. NKE, AAPL, TSLA")
+        submitted = st.form_submit_button("▶  Run Analysis", type="primary",
+                                          width="stretch")
+    if submitted:
+        cleaned = ticker_in.strip().lstrip("$").strip().upper()
+        if cleaned:
+            st.session_state["ticker"] = cleaned
         else:
             st.sidebar.warning("Enter a ticker first.")
 
@@ -2041,11 +2095,31 @@ def main():
             "logins.")
         st.stop()
 
+    if st.sidebar.button("↻ Refresh Yahoo data", width="stretch",
+                         help="Clear the 1-hour data cache and refetch "
+                              "everything from Yahoo Finance."):
+        fetch_bundle.clear()
+        fetch_risk_free.clear()
+        run_analysis.clear()
+
     with st.spinner("Fetching data and running analysis..."):
         bundle = fetch_bundle(ticker)
     if not bundle["ok"]:
-        st.error(f"Could not fetch data for ticker {ticker}. "
-                 "Please check the ticker and try again.")
+        # Never cache a failed fetch — the next click must retry for real.
+        try:
+            fetch_bundle.clear(ticker)
+        except Exception:                              # noqa: BLE001
+            fetch_bundle.clear()
+        failed = bundle.get("fetch_log") or []
+        detail = (" Yahoo endpoints that failed: " + ", ".join(failed) + ".") \
+            if failed else ""
+        st.error(f"Could not fetch usable data for ticker **{ticker}**."
+                 f"{detail}\n\n"
+                 "- If the symbol is wrong, correct it (examples: NKE, AAPL, "
+                 "RY.TO, AZN.L).\n"
+                 "- If the symbol is right, Yahoo Finance is likely "
+                 "rate-limiting this server — wait a minute and click "
+                 "**Run Analysis** again.")
         st.stop()
 
     # -- overrides ---------------------------------------------------------------
@@ -2251,8 +2325,11 @@ def main():
     e2.metric("Historical FCFF CAGR", pct(bundle["hist_fcf_cagr"]),
               help=f"Longest span available "
                    f"({bundle['hist_span_years'] or '~5'} years).")
-    e3.metric("Verdict", (sig["verdict"] or "N/A").title()
-              .replace("Priced For ", ""),
+    verdict_short = {"PRICED FOR OUTPERFORMANCE": "Outperformance",
+                     "FAIRLY ANCHORED": "Anchored",
+                     "PRICED FOR DECLINE": "Decline",
+                     "MIXED SIGNALS": "Mixed"}
+    e3.metric("Verdict", verdict_short.get(sig["verdict"], "N/A"),
               help="Majority signal across the three methods vs their "
                    "historical baselines.")
     e4.metric("P(price justified by history)",
@@ -2271,9 +2348,7 @@ def main():
               help="Positive = the business earns above its cost of "
                    "capital; growth creates value.")
     if sig["verdict"]:
-        st.markdown(f"**Bottom line:** {sig['agree']} of {sig['usable']} "
-                    f"methods say **{sig['verdict']}** — "
-                    f"{VERDICT_MEANING[sig['verdict']]}.")
+        st.markdown(f"**Bottom line:** {verdict_sentence(sig)}.")
 
     # ---- integrity panel + memo download --------------------------------------
     warn_ct = sum(1 for lv, _, _ in checks if lv == "warn")
